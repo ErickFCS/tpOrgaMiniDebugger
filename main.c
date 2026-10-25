@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +25,7 @@
 #define PERMISSIONS_LENGTH 8
 #define MAPS_FIELDS_READ 3
 
+#define MEMORY_WORD_SIZE sizeof(long)
 #define BYTE_MASK 0xffL
 #define INT3_OPCODE 0xccL
 
@@ -62,24 +64,32 @@
 #define UNEXPECTED_TRAP_ERROR "error: unexpected trap at 0x%lx\n"
 #define BASE_INFO "[tracer] child pid %d, base address: 0x%lx\n"
 
-typedef struct user_regs_struct user_regs_struct_t;
-typedef struct breakpoint breakpoint_t;
-typedef int (*operation_t)(pid_t pid, const breakpoint_t *breakpoint);
 
-struct breakpoint {
+typedef struct breakpoint {
   uint64_t addr;
   long orig_word;
   operation_t operation;
-};
+} breakpoint_t;
+
+typedef struct word_slot {
+  uint64_t addr;
+  long original;
+  size_t offset;
+  size_t length;
+  size_t data_offset;
+} word_slot_t;
 
 typedef struct challenge {
   uint64_t offset;
   operation_t operation;
 } challenge_t;
 
-static breakpoint_t breakpoints[CHALLENGE_COUNT];
-static size_t planted_count;
-static uint64_t target_base;
+typedef struct user_regs_struct user_regs_struct_t;
+typedef int (*operation_t)(pid_t pid, const breakpoint_t *breakpoint);
+
+breakpoint_t breakpoints[CHALLENGE_COUNT];
+size_t planted_count;
+uint64_t target_base;
 
 int operation_challenge_1(pid_t pid, const breakpoint_t *breakpoint);
 int operation_challenge_2(pid_t pid, const breakpoint_t *breakpoint);
@@ -95,19 +105,15 @@ int operation_challenge_6(pid_t pid, const breakpoint_t *breakpoint);
  * trap only on `jp` lets NaN slip through `jne`.
  */
 static const challenge_t CHALLENGES[CHALLENGE_COUNT] = {
-    {0x1773, operation_challenge_1},
-    {0x17cd, operation_challenge_2},
-    {0x1833, operation_challenge_3},
-    {0x1915, operation_challenge_4},
-    {0x1773, operation_challenge_5},
-    {0x1966, operation_challenge_6},
+    {0x176e, operation_challenge_1},
+    {0x17c8, operation_challenge_2},
+    {0x182f, operation_challenge_3},
+    {0x18a1, operation_challenge_4},
+    {0x1911, operation_challenge_5},
+    {0x195f, operation_challenge_6},
 };
 
-/*
- * Reads one word from the target. Success is reported through `word`,
- * failure through the return value, so a word equal to -1 is not an error.
- */
-int read_memory(pid_t pid, uint64_t addr, long *word) {
+int peek_word(pid_t pid, uint64_t addr, long *word) {
   long peeked;
 
   errno = 0;
@@ -122,40 +128,125 @@ int read_memory(pid_t pid, uint64_t addr, long *word) {
   return EXIT_SUCCESS;
 }
 
-/*
- * Writes `size` bytes at `addr`, which must fit in a single machine word.
- * The target only accepts whole words, so the bytes around the range are
- * read back and written unchanged.
- */
-int write_memory(pid_t pid, uint64_t addr, const void *data, size_t size) {
-  uint64_t word_addr = addr - addr % MEMORY_WORD_SIZE;
-  size_t byte = addr - word_addr;
-  unsigned char bytes[MEMORY_WORD_SIZE];
-  long word;
-  int result = EXIT_SUCCESS;
-
-  if (addr < target_base) {
-    fprintf(stderr, UNMAPPED_ERROR, (unsigned long)addr, TARGET_NAME);
-    result = EXIT_FAILURE;
-  } else if (byte + size > MEMORY_WORD_SIZE) {
-    fprintf(stderr, OUT_OF_WORD_ERROR, size, (unsigned long)addr,
-            (unsigned long)word_addr);
-    result = EXIT_FAILURE;
-  } else {
-    result = read_memory(pid, word_addr, &word);
+int poke_word(pid_t pid, uint64_t addr, long value) {
+  if (ptrace(PTRACE_POKETEXT, pid, (void *)addr, (void *)value) == -1) {
+    perror(POKETEXT_ERROR);
+    return EXIT_FAILURE;
   }
 
-  if (result == EXIT_SUCCESS) {
-    memcpy(bytes, &word, MEMORY_WORD_SIZE);
-    memcpy(&bytes[byte], data, size);
+  return EXIT_SUCCESS;
+}
 
-    if (ptrace(PTRACE_POKETEXT, pid, (void *)word_addr, (void *)word) == -1) {
-      perror(POKETEXT_ERROR);
-      result = EXIT_FAILURE;
+int read_memory(pid_t pid, uint64_t addr, void *buffer, size_t size) {
+  unsigned char *out = buffer;
+  size_t done = 0;
+
+  if (size == 0) {
+    return EXIT_SUCCESS;
+  }
+
+  if (addr % MEMORY_WORD_SIZE != 0) {
+    uint64_t word_addr = addr - addr % MEMORY_WORD_SIZE;
+    size_t offset = (size_t)(addr - word_addr);
+    size_t chunk = MEMORY_WORD_SIZE - offset;
+    long word;
+
+    if (chunk > size) {
+      chunk = size;
+    }
+
+    if (peek_word(pid, word_addr, &word) == EXIT_FAILURE) {
+      return EXIT_FAILURE;
+    }
+
+    memcpy(out, (unsigned char *)&word + offset, chunk);
+    done = chunk;
+  }
+
+  while (size - done >= MEMORY_WORD_SIZE) {
+    long word;
+
+    if (peek_word(pid, addr + done, &word) == EXIT_FAILURE) {
+      return EXIT_FAILURE;
+    }
+
+    memcpy(out + done, &word, MEMORY_WORD_SIZE);
+    done += MEMORY_WORD_SIZE;
+  }
+
+  if (done < size) {
+    long word;
+
+    if (peek_word(pid, addr + done, &word) == EXIT_FAILURE) {
+      return EXIT_FAILURE;
+    }
+
+    memcpy(out + done, &word, size - done);
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int write_memory(pid_t pid, uint64_t addr, const void *data, size_t size) {
+  const unsigned char *in = data;
+  uint64_t first_word = addr - addr % MEMORY_WORD_SIZE;
+  size_t leading = (size_t)(addr - first_word);
+  size_t slot_count =
+      (leading + size + MEMORY_WORD_SIZE - 1) / MEMORY_WORD_SIZE;
+  word_slot_t *slots;
+  size_t done = 0;
+  size_t index;
+
+  if (size == 0) {
+    return EXIT_SUCCESS;
+  }
+
+  slots = malloc(slot_count * sizeof(*slots));
+  if (slots == NULL) {
+    perror(MALLOC_ERROR);
+    return EXIT_FAILURE;
+  }
+
+  for (index = 0; index < slot_count; index++) {
+    slots[index].addr = first_word + index * MEMORY_WORD_SIZE;
+    slots[index].offset = (index == 0) ? leading : 0;
+    slots[index].length = MEMORY_WORD_SIZE - slots[index].offset;
+    if (slots[index].length > size - done) {
+      slots[index].length = size - done;
+    }
+    slots[index].data_offset = done;
+    done += slots[index].length;
+  }
+
+  for (index = 0; index < slot_count; index++) {
+    if (peek_word(pid, slots[index].addr, &slots[index].original) ==
+        EXIT_FAILURE) {
+      free(slots);
+      return EXIT_FAILURE;
     }
   }
 
-  return result;
+  for (index = 0; index < slot_count; index++) {
+    unsigned char bytes[MEMORY_WORD_SIZE];
+    long patched;
+
+    memcpy(bytes, &slots[index].original, MEMORY_WORD_SIZE);
+    memcpy(&bytes[slots[index].offset], in + slots[index].data_offset,
+           slots[index].length);
+    memcpy(&patched, bytes, MEMORY_WORD_SIZE);
+
+    if (poke_word(pid, slots[index].addr, patched) == EXIT_FAILURE) {
+      while (index > 0) {
+        index--;
+        poke_word(pid, slots[index].addr, slots[index].original);
+      }
+      free(slots);
+      return EXIT_FAILURE;
+    }
+  }
+
+  free(slots);
+  return EXIT_SUCCESS;
 }
 
 int read_register(pid_t pid, user_regs_struct_t *registers) {
@@ -293,7 +384,7 @@ void detach(pid_t pid) {
 }
 
 /* Explains why the tracee is not stopped anymore. Always a failure. */
-static int report_termination(int status) {
+int report_termination(int status) {
   if (WIFEXITED(status)) {
     fprintf(stderr, EXITED_ERROR, WEXITSTATUS(status));
   } else if (WIFSIGNALED(status)) {
@@ -305,12 +396,12 @@ static int report_termination(int status) {
   return EXIT_FAILURE;
 }
 
-static int stop_is_trap(int status) {
+int stop_is_trap(int status) {
   return WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP;
 }
 
 /* Blocks until the tracee reports a state, retrying interrupted waits. */
-static int wait_stop(pid_t pid, int *status) {
+int wait_stop(pid_t pid, int *status) {
   int result = EXIT_SUCCESS;
 
   while (result == EXIT_SUCCESS && waitpid(pid, status, 0) == -1) {
@@ -332,15 +423,18 @@ static int wait_stop(pid_t pid, int *status) {
 int wait_breakpoint(pid_t pid) {
   int status;
   int result = EXIT_SUCCESS;
+  bool found = false;
 
-  if (wait_stop(pid, &status) == EXIT_FAILURE) {
-    result = EXIT_FAILURE;
-  } else if (stop_is_trap(status)) {
-    result = EXIT_SUCCESS;
-  } else if (WIFSTOPPED(status)) {
-    result = resume(pid, WSTOPSIG(status));
-  } else {
-    result = report_termination(status);
+  while (!found && result != EXIT_FAILURE) {
+    if (wait_stop(pid, &status) == EXIT_FAILURE) {
+      result = EXIT_FAILURE;
+    } else if (stop_is_trap(status)) {
+      found = true;
+    } else if (WIFSTOPPED(status)) {
+      result = resume(pid, WSTOPSIG(status));
+    } else {
+      result = report_termination(status);
+    }
   }
 
   return result;
@@ -354,28 +448,25 @@ int wait_breakpoint(pid_t pid) {
  * absorbed by a single step and are not counted as completions.
  */
 int handle_breakpoint(pid_t pid, breakpoint_t *breakpoint) {
-  int first_hit = breakpoint->orig_word == 0;
   int result = EXIT_SUCCESS;
 
-  if (first_hit) {
-    printf(CHALLENGE_HIT_INFO, (unsigned long)breakpoint->addr);
-    result = breakpoint->operation(pid, breakpoint);
-  }
+  printf(CHALLENGE_HIT_INFO, (unsigned long)breakpoint->addr);
+  result = breakpoint->operation(pid, breakpoint);
 
-  if (result == EXIT_SUCCESS && first_hit) {
+  if (result == EXIT_SUCCESS) {
     result = clear_breakpoint(pid, breakpoint);
   }
 
-  if (result == EXIT_SUCCESS) {
-    result = single_step(pid);
+  user_regs_struct_t regs;
+
+  if (read_register(pid, &regs) == EXIT_FAILURE) {
+    return EXIT_FAILURE;
   }
 
-  if (result == EXIT_SUCCESS) {
-    result = wait_breakpoint(pid);
-  }
+  regs.rip = breakpoint->addr; /* rewind past the int3 */
 
-  if (result == EXIT_SUCCESS && first_hit) {
-    result = set_breakpoint(pid, breakpoint);
+  if (write_register(pid, &regs) == EXIT_FAILURE) {
+    return EXIT_FAILURE;
   }
 
   return result;
@@ -414,9 +505,7 @@ int process_trap(pid_t pid, uint64_t trap_addr, size_t planted,
   }
 
   if (result == EXIT_SUCCESS) {
-    if (breakpoint->orig_word == 0) {
-      (*handled)++;
-    }
+    (*handled)++;
     result = handle_breakpoint(pid, breakpoint);
   }
 
@@ -432,9 +521,14 @@ int wait_for_exit(pid_t pid) {
   int status;
   int result = wait_stop(pid, &status);
 
-  while (result == EXIT_SUCCESS && !WIFEXITED(status) &&
-         !WIFSIGNALED(status)) {
-    result = wait_stop(pid, &status);
+  while (result == EXIT_SUCCESS && !WIFEXITED(status) && !WIFSIGNALED(status)) {
+    if (WIFSTOPPED(status)) {
+      result = resume(pid, NO_SIGNAL);
+    }
+
+    if (result == EXIT_SUCCESS) {
+      result = wait_stop(pid, &status);
+    }
   }
 
   return result;
@@ -517,9 +611,8 @@ int wait_for_exec(pid_t pid) {
     return EXIT_FAILURE;
   }
 
-  if (resume(pid, NO_SIGNAL) == EXIT_FAILURE ||
-      wait_breakpoint(pid) == EXIT_FAILURE) {
-    return EXIT_FAILURE;
+  if (!stop_is_trap(status)) {
+    return report_termination(status);
   }
 
   return EXIT_SUCCESS;
