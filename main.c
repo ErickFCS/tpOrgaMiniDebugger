@@ -27,6 +27,9 @@
 #define BYTE_MASK 0xffL
 #define INT3_OPCODE 0xccL
 
+#define NO_SIGNAL 0
+#define ADDRESS_BACKSTEP 1
+
 #define PROGRAM_INDEX 1
 #define CHALLENGE_COUNT 6
 
@@ -42,6 +45,7 @@
 #define CONT_ERROR "PTRACE_CONT"
 #define DETACH_ERROR "PTRACE_DETACH"
 #define GETREGS_ERROR "PTRACE_GETREGS"
+#define SETREGS_ERROR "PTRACE_SETREGS"
 #define TRACEME_ERROR "PTRACE_TRACEME"
 #define EXECV_ERROR "execv"
 #define WAITPID_ERROR "waitpid"
@@ -51,30 +55,150 @@
 #define SIGNALED_ERROR "error: child killed by signal %d\n"
 #define STALLED_ERROR "error: child stopped and could not be resumed\n"
 
+#define UNMAPPED_ERROR "error: write at 0x%lx is not inside %s\n"
+#define OUT_OF_WORD_ERROR "error: %zu bytes at 0x%lx overflow the word at %lx\n"
+
 #define CHALLENGE_HIT_INFO "[tracer] challenge hit at 0x%lx\n"
 #define UNEXPECTED_TRAP_ERROR "error: unexpected trap at 0x%lx\n"
 #define BASE_INFO "[tracer] child pid %d, base address: 0x%lx\n"
 
-typedef struct breakpoint {
+typedef struct user_regs_struct user_regs_struct_t;
+typedef struct breakpoint breakpoint_t;
+typedef int (*operation_t)(pid_t pid, const breakpoint_t *breakpoint);
+
+struct breakpoint {
   uint64_t addr;
   long orig_word;
-} breakpoint_t;
-
-typedef struct user_regs_struct user_regs_struct_t;
-
-/*
- * Image-relative addresses where each challenge is decided, taken from the
- * conditional jump that fails it. The trap must sit exactly there: a
- * challenge reads its input through library functions, and a breakpoint
- * inside them is overwritten by the text they return, which strands the
- * tracee.
- */
-static const uint64_t CHALLENGE_OFFSETS[CHALLENGE_COUNT] = {
-    0x1773, 0x17cd, 0x1833, 0x10, 0x1915, 0x1773,
+  operation_t operation;
 };
+
+typedef struct challenge {
+  uint64_t offset;
+  operation_t operation;
+} challenge_t;
 
 static breakpoint_t breakpoints[CHALLENGE_COUNT];
 static size_t planted_count;
+static uint64_t target_base;
+
+int operation_challenge_1(pid_t pid, const breakpoint_t *breakpoint);
+int operation_challenge_2(pid_t pid, const breakpoint_t *breakpoint);
+int operation_challenge_3(pid_t pid, const breakpoint_t *breakpoint);
+int operation_challenge_4(pid_t pid, const breakpoint_t *breakpoint);
+int operation_challenge_5(pid_t pid, const breakpoint_t *breakpoint);
+int operation_challenge_6(pid_t pid, const breakpoint_t *breakpoint);
+
+/*
+ * Where each challenge is decided: the conditional jump that fails it.
+ * The trap must sit exactly there. A breakpoint inside a library call is
+ * overwritten by what that call returns, which strands the tracee, and a
+ * trap only on `jp` lets NaN slip through `jne`.
+ */
+static const challenge_t CHALLENGES[CHALLENGE_COUNT] = {
+    {0x1773, operation_challenge_1},
+    {0x17cd, operation_challenge_2},
+    {0x1833, operation_challenge_3},
+    {0x1915, operation_challenge_4},
+    {0x1773, operation_challenge_5},
+    {0x1966, operation_challenge_6},
+};
+
+/*
+ * Reads one word from the target. Success is reported through `word`,
+ * failure through the return value, so a word equal to -1 is not an error.
+ */
+int read_memory(pid_t pid, uint64_t addr, long *word) {
+  long peeked;
+
+  errno = 0;
+  peeked = ptrace(PTRACE_PEEKTEXT, pid, (void *)addr, NULL);
+
+  if (peeked == -1 && errno != 0) {
+    perror(PEEKTEXT_ERROR);
+    return EXIT_FAILURE;
+  }
+
+  *word = peeked;
+  return EXIT_SUCCESS;
+}
+
+/*
+ * Writes `size` bytes at `addr`, which must fit in a single machine word.
+ * The target only accepts whole words, so the bytes around the range are
+ * read back and written unchanged.
+ */
+int write_memory(pid_t pid, uint64_t addr, const void *data, size_t size) {
+  uint64_t word_addr = addr - addr % MEMORY_WORD_SIZE;
+  size_t byte = addr - word_addr;
+  unsigned char bytes[MEMORY_WORD_SIZE];
+  long word;
+  int result = EXIT_SUCCESS;
+
+  if (addr < target_base) {
+    fprintf(stderr, UNMAPPED_ERROR, (unsigned long)addr, TARGET_NAME);
+    result = EXIT_FAILURE;
+  } else if (byte + size > MEMORY_WORD_SIZE) {
+    fprintf(stderr, OUT_OF_WORD_ERROR, size, (unsigned long)addr,
+            (unsigned long)word_addr);
+    result = EXIT_FAILURE;
+  } else {
+    result = read_memory(pid, word_addr, &word);
+  }
+
+  if (result == EXIT_SUCCESS) {
+    memcpy(bytes, &word, MEMORY_WORD_SIZE);
+    memcpy(&bytes[byte], data, size);
+
+    if (ptrace(PTRACE_POKETEXT, pid, (void *)word_addr, (void *)word) == -1) {
+      perror(POKETEXT_ERROR);
+      result = EXIT_FAILURE;
+    }
+  }
+
+  return result;
+}
+
+int read_register(pid_t pid, user_regs_struct_t *registers) {
+  if (ptrace(PTRACE_GETREGS, pid, NULL, registers) == -1) {
+    perror(GETREGS_ERROR);
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int write_register(pid_t pid, const user_regs_struct_t *registers) {
+  if (ptrace(PTRACE_SETREGS, pid, NULL, (void *)registers) == -1) {
+    perror(SETREGS_ERROR);
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int operation_challenge_1(pid_t pid, const breakpoint_t *breakpoint) {}
+
+int operation_challenge_2(pid_t pid, const breakpoint_t *breakpoint) {}
+
+int operation_challenge_3(pid_t pid, const breakpoint_t *breakpoint) {}
+
+int operation_challenge_4(pid_t pid, const breakpoint_t *breakpoint) {}
+
+int operation_challenge_5(pid_t pid, const breakpoint_t *breakpoint) {}
+
+uint64_t parse_mapping_start(const char *line) {
+  uint64_t start = 0;
+  uint64_t end;
+  char permissions[PERMISSIONS_LENGTH];
+
+  if (strstr(line, TARGET_NAME) != NULL &&
+      sscanf(line, MAPS_FIELDS_FORMAT, &start, &end, permissions) !=
+          MAPS_FIELDS_READ) {
+    start = 0;
+  }
+
+  return start;
+}
 
 /*
  * Reads the load base of the target from /proc/<pid>/maps.
@@ -99,15 +223,7 @@ int read_base_address(pid_t pid, uint64_t *base) {
 
   *base = 0;
   while (*base == 0 && fgets(line, sizeof(line), file) != NULL) {
-    uint64_t start;
-    uint64_t end;
-    char permissions[PERMISSIONS_LENGTH];
-
-    if (strstr(line, TARGET_NAME) != NULL &&
-        sscanf(line, MAPS_FIELDS_FORMAT, &start, &end, permissions) ==
-            MAPS_FIELDS_READ) {
-      *base = start;
-    }
+    *base = parse_mapping_start(line);
   }
 
   fclose(file);
@@ -122,24 +238,20 @@ int read_base_address(pid_t pid, uint64_t *base) {
 
 /* Saves the original word of the instruction and replaces its first byte. */
 int set_breakpoint(pid_t pid, breakpoint_t *breakpoint) {
-  errno = 0;
-  long peeked = ptrace(PTRACE_PEEKTEXT, pid, (void *)breakpoint->addr, NULL);
+  long trap;
+  int result = read_memory(pid, breakpoint->addr, &breakpoint->orig_word);
 
-  if (peeked == -1 && errno != 0) {
-    perror(PEEKTEXT_ERROR);
-    return EXIT_FAILURE;
+  if (result == EXIT_SUCCESS) {
+    trap = (breakpoint->orig_word & ~BYTE_MASK) | INT3_OPCODE;
+
+    if (ptrace(PTRACE_POKETEXT, pid, (void *)breakpoint->addr,
+               (void *)trap) == -1) {
+      perror(POKETEXT_ERROR);
+      result = EXIT_FAILURE;
+    }
   }
 
-  breakpoint->orig_word = peeked;
-  long trap = (peeked & ~BYTE_MASK) | INT3_OPCODE;
-
-  if (ptrace(PTRACE_POKETEXT, pid, (void *)breakpoint->addr, (void *)trap) ==
-      -1) {
-    perror(POKETEXT_ERROR);
-    return EXIT_FAILURE;
-  }
-
-  return EXIT_SUCCESS;
+  return result;
 }
 
 int clear_breakpoint(pid_t pid, const breakpoint_t *breakpoint) {
@@ -161,7 +273,7 @@ int single_step(pid_t pid) {
   return EXIT_SUCCESS;
 }
 
-/* Continues the tracee, delivering `signal` if it is not zero. */
+/* Continues the tracee, delivering `signal` to it unless it is NO_SIGNAL. */
 int resume(pid_t pid, int signal) {
   if (ptrace(PTRACE_CONT, pid, NULL, (void *)(long)signal) == -1) {
     perror(CONT_ERROR);
@@ -235,10 +347,11 @@ int wait_breakpoint(pid_t pid) {
 }
 
 /*
- * Only the first hit on a breakpoint is reported. That hit restores the
- * original instruction, single steps over it and plants the breakpoint
- * again. Later hits are absorbed by a single step, so they are not counted
- * as challenge completions.
+ * Only the first hit on a breakpoint is reported. That hit runs the
+ * breakpoint operation before the instruction executes, so the condition it
+ * evaluates already sees the forged state. The original instruction is then
+ * restored, single stepped and the breakpoint planted again; later hits are
+ * absorbed by a single step and are not counted as completions.
  */
 int handle_breakpoint(pid_t pid, breakpoint_t *breakpoint) {
   int first_hit = breakpoint->orig_word == 0;
@@ -246,6 +359,10 @@ int handle_breakpoint(pid_t pid, breakpoint_t *breakpoint) {
 
   if (first_hit) {
     printf(CHALLENGE_HIT_INFO, (unsigned long)breakpoint->addr);
+    result = breakpoint->operation(pid, breakpoint);
+  }
+
+  if (result == EXIT_SUCCESS && first_hit) {
     result = clear_breakpoint(pid, breakpoint);
   }
 
@@ -264,10 +381,16 @@ int handle_breakpoint(pid_t pid, breakpoint_t *breakpoint) {
   return result;
 }
 
+/*
+ * Maps a trap back to its breakpoint. The cpu reports the trap one byte
+ * past the instruction, but a faulting data access can be restarted one
+ * byte before it, so both addresses are accepted.
+ */
 int find_breakpoint(uint64_t addr, size_t planted, breakpoint_t **found) {
   size_t index = 0;
 
-  while (index < planted && breakpoints[index].addr != addr) {
+  while (index < planted && breakpoints[index].addr != addr &&
+         breakpoints[index].addr != addr + ADDRESS_BACKSTEP) {
     index++;
   }
 
@@ -298,7 +421,7 @@ int process_trap(pid_t pid, uint64_t trap_addr, size_t planted,
   }
 
   if (result == EXIT_SUCCESS) {
-    result = resume(pid, 0);
+    result = resume(pid, NO_SIGNAL);
   }
 
   return result;
@@ -326,11 +449,11 @@ int wait_for_challenges(pid_t pid, size_t planted) {
 
     if (wait_breakpoint(pid) == EXIT_FAILURE) {
       result = EXIT_FAILURE;
-    } else if (ptrace(PTRACE_GETREGS, pid, NULL, &registers) == -1) {
-      perror(GETREGS_ERROR);
+    } else if (read_register(pid, &registers) == EXIT_FAILURE) {
       result = EXIT_FAILURE;
     } else {
-      result = process_trap(pid, registers.rip - 1, planted, &handled);
+      result = process_trap(pid, registers.rip - ADDRESS_BACKSTEP, planted,
+                            &handled);
     }
   }
 
@@ -348,8 +471,9 @@ int plant_breakpoints(pid_t pid, uint64_t base, size_t *planted) {
 
   *planted = 0;
   while (result == EXIT_SUCCESS && index < CHALLENGE_COUNT) {
-    breakpoints[index].addr = base + CHALLENGE_OFFSETS[index];
+    breakpoints[index].addr = base + CHALLENGES[index].offset;
     breakpoints[index].orig_word = 0;
+    breakpoints[index].operation = CHALLENGES[index].operation;
     result = set_breakpoint(pid, &breakpoints[index]);
     (*planted)++;
     index++;
@@ -393,7 +517,8 @@ int wait_for_exec(pid_t pid) {
     return EXIT_FAILURE;
   }
 
-  if (resume(pid, 0) == EXIT_FAILURE || wait_breakpoint(pid) == EXIT_FAILURE) {
+  if (resume(pid, NO_SIGNAL) == EXIT_FAILURE ||
+      wait_breakpoint(pid) == EXIT_FAILURE) {
     return EXIT_FAILURE;
   }
 
@@ -405,7 +530,7 @@ int neutralize(pid_t pid, uint64_t base) {
   int result = plant_breakpoints(pid, base, &planted_count);
 
   if (result == EXIT_SUCCESS) {
-    result = resume(pid, 0);
+    result = resume(pid, NO_SIGNAL);
   }
 
   if (result == EXIT_SUCCESS) {
@@ -416,16 +541,15 @@ int neutralize(pid_t pid, uint64_t base) {
 }
 
 int tracer_routine(pid_t pid) {
-  uint64_t base;
   int result;
 
   if (wait_for_exec(pid) == EXIT_FAILURE) {
     result = EXIT_FAILURE;
-  } else if (read_base_address(pid, &base) == EXIT_FAILURE) {
+  } else if (read_base_address(pid, &target_base) == EXIT_FAILURE) {
     result = EXIT_FAILURE;
   } else {
-    printf(BASE_INFO, pid, (unsigned long)base);
-    result = neutralize(pid, base);
+    printf(BASE_INFO, pid, (unsigned long)target_base);
+    result = neutralize(pid, target_base);
   }
 
   if (result == EXIT_FAILURE) {
