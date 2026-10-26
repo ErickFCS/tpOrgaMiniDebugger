@@ -48,10 +48,13 @@
 #define DETACH_ERROR "PTRACE_DETACH"
 #define GETREGS_ERROR "PTRACE_GETREGS"
 #define SETREGS_ERROR "PTRACE_SETREGS"
+#define GETFPREGS_ERROR "PTRACE_GETFPREGS"
+#define SETFPREGS_ERROR "PTRACE_SETFPREGS"
 #define TRACEME_ERROR "PTRACE_TRACEME"
 #define EXECV_ERROR "execv"
 #define WAITPID_ERROR "waitpid"
 #define FORK_ERROR "fork"
+#define MALLOC_ERROR "malloc"
 
 #define EXITED_ERROR "error: child exited with code %d\n"
 #define SIGNALED_ERROR "error: child killed by signal %d\n"
@@ -64,12 +67,16 @@
 #define UNEXPECTED_TRAP_ERROR "error: unexpected trap at 0x%lx\n"
 #define BASE_INFO "[tracer] child pid %d, base address: 0x%lx\n"
 
+typedef struct breakpoint breakpoint_t;
+typedef struct user_regs_struct user_regs_struct_t;
+typedef struct user_fpregs_struct user_fpregs_struct_t;
+typedef int (*operation_t)(pid_t pid, const breakpoint_t *breakpoint);
 
-typedef struct breakpoint {
+struct breakpoint {
   uint64_t addr;
   long orig_word;
   operation_t operation;
-} breakpoint_t;
+};
 
 typedef struct word_slot {
   uint64_t addr;
@@ -83,9 +90,6 @@ typedef struct challenge {
   uint64_t offset;
   operation_t operation;
 } challenge_t;
-
-typedef struct user_regs_struct user_regs_struct_t;
-typedef int (*operation_t)(pid_t pid, const breakpoint_t *breakpoint);
 
 breakpoint_t breakpoints[CHALLENGE_COUNT];
 size_t planted_count;
@@ -104,13 +108,10 @@ int operation_challenge_6(pid_t pid, const breakpoint_t *breakpoint);
  * overwritten by what that call returns, which strands the tracee, and a
  * trap only on `jp` lets NaN slip through `jne`.
  */
-static const challenge_t CHALLENGES[CHALLENGE_COUNT] = {
-    {0x176e, operation_challenge_1},
-    {0x17c8, operation_challenge_2},
-    {0x182f, operation_challenge_3},
-    {0x18a1, operation_challenge_4},
-    {0x1911, operation_challenge_5},
-    {0x195f, operation_challenge_6},
+const challenge_t CHALLENGES[CHALLENGE_COUNT] = {
+    {0x176e, operation_challenge_1}, {0x17c8, operation_challenge_2},
+    {0x182f, operation_challenge_3}, {0x18ae, operation_challenge_4},
+    {0x1911, operation_challenge_5}, {0x195f, operation_challenge_6},
 };
 
 int peek_word(pid_t pid, uint64_t addr, long *word) {
@@ -267,15 +268,138 @@ int write_register(pid_t pid, const user_regs_struct_t *registers) {
   return EXIT_SUCCESS;
 }
 
-int operation_challenge_1(pid_t pid, const breakpoint_t *breakpoint) {}
+int read_fp_register(pid_t pid, user_fpregs_struct_t *registers) {
+  if (ptrace(PTRACE_GETFPREGS, pid, NULL, registers) == -1) {
+    perror(GETFPREGS_ERROR);
+    return EXIT_FAILURE;
+  }
 
-int operation_challenge_2(pid_t pid, const breakpoint_t *breakpoint) {}
+  return EXIT_SUCCESS;
+}
 
-int operation_challenge_3(pid_t pid, const breakpoint_t *breakpoint) {}
+int write_fp_register(pid_t pid, const user_fpregs_struct_t *registers) {
+  if (ptrace(PTRACE_SETFPREGS, pid, NULL, (void *)registers) == -1) {
+    perror(SETFPREGS_ERROR);
+    return EXIT_FAILURE;
+  }
 
-int operation_challenge_4(pid_t pid, const breakpoint_t *breakpoint) {}
+  return EXIT_SUCCESS;
+}
 
-int operation_challenge_5(pid_t pid, const breakpoint_t *breakpoint) {}
+/* Filled in per challenge: each one decides how to skip its own check. */
+int operation_challenge_1(pid_t pid, const breakpoint_t *breakpoint) {
+  (void)breakpoint;
+  user_regs_struct_t regs;
+
+  if (read_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  int theirValue = (int)regs.r15;
+
+  if (write_memory(pid, regs.rsp + 0x44, &theirValue, sizeof(int)) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int operation_challenge_2(pid_t pid, const breakpoint_t *breakpoint) {
+  (void)breakpoint;
+  user_regs_struct_t regs;
+  user_fpregs_struct_t fpregs;
+
+  if (read_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  if (read_fp_register(pid, &fpregs)) {
+    return EXIT_FAILURE;
+  }
+
+  float theirValue;
+  memcpy(&theirValue, &fpregs.xmm_space[12], sizeof(float));
+
+  if (write_memory(pid, regs.rsp + 0x48, &theirValue, sizeof(float)) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int operation_challenge_3(pid_t pid, const breakpoint_t *breakpoint) {
+  (void)breakpoint;
+  user_regs_struct_t regs;
+
+  if (read_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  int theirValue = (int)regs.rbx;
+
+  if (write_memory(pid, regs.rsp + 0x44, &theirValue, sizeof(int)) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int operation_challenge_4(pid_t pid, const breakpoint_t *breakpoint) {
+  (void)breakpoint;
+  user_regs_struct_t regs;
+
+  if (read_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  memcpy(&regs.rdi, &regs.rsi, 4);
+
+  if (write_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int operation_challenge_5(pid_t pid, const breakpoint_t *breakpoint) {
+  (void)breakpoint;
+  user_regs_struct_t regs;
+
+  if (read_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  int theirValue = (int)regs.rbx;
+
+  if (write_memory(pid, regs.rsp + 0x44, &theirValue, sizeof(int)) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
+
+int operation_challenge_6(pid_t pid, const breakpoint_t *breakpoint) {
+  (void)breakpoint;
+  user_regs_struct_t regs;
+  user_fpregs_struct_t fpregs;
+
+  if (read_register(pid, &regs) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  if (read_fp_register(pid, &fpregs)) {
+    return EXIT_FAILURE;
+  }
+
+  float theirValue;
+  memcpy(&theirValue, &fpregs.xmm_space[16], sizeof(float));
+
+  if (write_memory(pid, regs.rsp + 0x4c, &theirValue, sizeof(float)) < 0) {
+    return EXIT_FAILURE;
+  }
+
+  return EXIT_SUCCESS;
+}
 
 uint64_t parse_mapping_start(const char *line) {
   uint64_t start = 0;
@@ -330,13 +454,14 @@ int read_base_address(pid_t pid, uint64_t *base) {
 /* Saves the original word of the instruction and replaces its first byte. */
 int set_breakpoint(pid_t pid, breakpoint_t *breakpoint) {
   long trap;
-  int result = read_memory(pid, breakpoint->addr, &breakpoint->orig_word);
+  int result = read_memory(pid, breakpoint->addr, &breakpoint->orig_word,
+                           MEMORY_WORD_SIZE);
 
   if (result == EXIT_SUCCESS) {
     trap = (breakpoint->orig_word & ~BYTE_MASK) | INT3_OPCODE;
 
-    if (ptrace(PTRACE_POKETEXT, pid, (void *)breakpoint->addr,
-               (void *)trap) == -1) {
+    if (ptrace(PTRACE_POKETEXT, pid, (void *)breakpoint->addr, (void *)trap) ==
+        -1) {
       perror(POKETEXT_ERROR);
       result = EXIT_FAILURE;
     }
