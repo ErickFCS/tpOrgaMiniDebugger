@@ -1,0 +1,21 @@
+Instrucciones de ejecución
+==========================
+
+Requisitos:
+- El ejecutable `tracer` compilado (ver instrucciones_compilacion.txt).
+- El binario `Bomba` en la raíz del proyecto (ruta fijada como `./Bomba`).
+
+Ejecución:
+    $ ./tracer
+
+El programa no recibe argumentos ni interacción del usuario: crea el proceso
+hijo con la bomba, la traza con `ptrace` e inyecta las claves de las seis
+etapas automáticamente. Por pantalla se imprime la salida habitual de la
+bomba; el código de salida `0` indica que la bomba quedó desactivada.
+
+Notas:
+- Correr desde la raíz del proyecto (la bomba se busca como `./Bomba`).
+- La entrada de la bomba se alimenta por un pipe interno; no requiere stdin.
+
+Para más detalles, consultar el informe (secciones "Ejecución" y
+"Pruebas y resultados").

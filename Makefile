@@ -5,6 +5,7 @@ OBJETIVO = tracer
 CARPETA_FUENTES = src
 CARPETA_LIB = lib
 CARPETA_OBJETOS = build
+CARPETA_PAQUETES = packages
 
 # Compilador y banderas
 CC = gcc
@@ -17,7 +18,7 @@ LIBS = memoria breakpoints trazado
 OBJS_LIB = $(addprefix $(CARPETA_OBJETOS)/,$(addsuffix .o,$(LIBS)))
 OBJ_MAIN = $(CARPETA_OBJETOS)/main.o
 
-.PHONY: all clean
+.PHONY: all clean empaquetarFuente empaquetarInforme empaquetarEjecutable
 
 all: $(OBJETIVO)
 
@@ -38,3 +39,23 @@ $(CARPETA_OBJETOS):
 
 clean:
 	rm -rf $(CARPETA_OBJETOS) $(OBJETIVO)
+
+informe.pdf: informe.typ
+	typst compile informe.typ informe.pdf
+
+empaquetar: $(CARPETA_PAQUETES)/fuente.zip $(CARPETA_PAQUETES)/informe.zip $(CARPETA_PAQUETES)/ejecutables.zip $(CARPETA_PAQUETES)/proyecto.zip
+
+$(CARPETA_PAQUETES)/fuente.zip: $(CARPETA_FUENTES)/main.c $(CARPETA_LIB)/* Makefile instrucciones_compilacion.txt instrucciones_ejecucion.txt | $(CARPETA_PAQUETES)
+	zip $@ $^
+
+$(CARPETA_PAQUETES)/informe.zip: informe.pdf instrucciones_compilacion.txt instrucciones_ejecucion.txt | $(CARPETA_PAQUETES)
+	zip $@ $^
+
+$(CARPETA_PAQUETES)/ejecutables.zip: $(OBJETIVO) Bomba instrucciones_ejecucion.txt | $(CARPETA_PAQUETES)
+	zip $@ $^
+
+$(CARPETA_PAQUETES)/proyecto.zip: $(OBJETIVO) $(CARPETA_FUENTES)/main.c $(CARPETA_LIB)/* Imagenes .clang-format .clangd .gitignore Bomba compile_flags.txt EnunciadoTP_2c2026.pdf informe.pdf informe.typ instrucciones_compilacion.txt instrucciones_ejecucion.txt LICENSE Makefile | $(CARPETA_PAQUETES)
+	zip $@ -r $^
+
+$(CARPETA_PAQUETES):
+	mkdir -p $(CARPETA_PAQUETES)

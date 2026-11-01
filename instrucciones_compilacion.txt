@@ -1,0 +1,21 @@
+Instrucciones de compilación
+=============================
+
+Requisitos:
+- gcc (compilador C99) y make (GNU Make), en GNU/Linux x86-64.
+- El binario objetivo `Bomba` en la raíz del proyecto (no se compila, viene incluido).
+
+Compilación:
+    $ make
+
+Esto compila los módulos de `lib/` y `src/main.c` en `build/` y enlaza el
+ejecutable `tracer` en la raíz. Banderas: `-Wall -Wextra -std=c99 -Ilib`.
+
+Limpieza:
+    $ make clean
+
+Compilación sin make (alternativa):
+    $ gcc -o tracer src/main.c lib/memoria.c lib/breakpoints.c lib/trazado.c -Ilib -std=c99
+
+Para más detalles, consultar el informe (sección "Prerrequisitos de
+compilación y ejecución").
