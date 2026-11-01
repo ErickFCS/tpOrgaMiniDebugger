@@ -59,9 +59,13 @@ static int leer_palabra(pid_t pid, uint64_t direccion, long *palabra) {
 /* Pre: 'pid' es un proceso trazado detenido; 'direccion' es el inicio de una
  *      palabra en su memoria.
  * Post: escribe 'valor' en esa direccion y devuelve EXIT_SUCCESS, o
- *       EXIT_FAILURE si ptrace falla. */
+ *       EXIT_FAILURE si ptrace falla; si el proceso ya no existe (ESRCH)
+ *       devuelve EXIT_SUCCESS porque no hay nada que restaurar. */
 static int escribir_palabra(pid_t pid, uint64_t direccion, long valor) {
   if (ptrace(PTRACE_POKETEXT, pid, (void *)direccion, (void *)valor) == ERROR_SYSCALL) {
+    if (errno == ESRCH) {
+      return EXIT_SUCCESS;
+    }
     perror(MSG_ERROR_POKETEXT);
     return EXIT_FAILURE;
   }

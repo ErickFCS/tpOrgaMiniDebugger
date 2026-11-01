@@ -175,7 +175,7 @@ El programa no recibe argumentos: al iniciarse crea el proceso hijo, traza la bo
     align: (left, left),
     stroke: 0.5pt,
     [*Ruta*], [*Responsabilidad*],
-    [`src/main.c`], [Punto de entrada: crea el proceso hijo y bifurca entre la rutina del hijo y la del observador.],
+    [`src/main.c`], [Punto de entrada: crea el pipe de entrada, el proceso hijo, y bifurca entre la rutina del hijo y la del observador.],
     [`lib/trazado.c/.h`], [Lógica del trazador: registros, base del binario, instalación/remoción de breakpoints, bucle de intercepción y operaciones de cada etapa.],
     [`lib/breakpoints.c/.h`], [Primitivas de breakpoint: guardar la palabra original e insertar el `INT3`, y restaurarla.],
     [`lib/memoria.c/.h`], [Acceso a memoria del trazado de longitud arbitraria, alineando por palabras de 8 bytes.],
@@ -249,7 +249,7 @@ Concentra la orquestación:
 
 == main
 
-Punto de entrada mínimo: realiza el `fork` y distribuye los roles. En el hijo llama a `rutina_hijo`; en el padre, `rutina_observador`, que secuencialmente espera el arranque, localiza la base, instala los breakpoints, reanuda al hijo, resuelve las seis etapas y espera su finalización. Si algún paso falla, remueve los breakpoints instalados y libera al hijo.
+Punto de entrada mínimo: crea un pipe y duplica su extremo de lectura sobre el stdin del proceso (que el hijo hereda tras el `fork`), de modo que la bomba lea su entrada del pipe en lugar del teclado. Realiza el `fork` y distribuye los roles: en el hijo llama a `rutina_hijo`; en el padre escribe en el pipe una línea parseable por etapa, cierra el extremo de escritura y llama a `rutina_observador`, que secuencialmente espera el arranque, localiza la base, instala los breakpoints, reanuda al hijo, resuelve las seis etapas y espera su finalización. Si algún paso falla, remueve los breakpoints instalados y libera al hijo.
 
 // ---------- 7. Análisis estático con Ghidra ----------
 = Análisis estático con Ghidra
@@ -323,7 +323,9 @@ En todas las ejecuciones las seis etapas se resolvieron y la bomba reportó su d
 
 *Etapa de texto.* La comparación usa `strcmp`, que no trabaja sobre registros de datos sino sobre los punteros pasados como argumentos. Para cumplir la consigna de inyectar en "los registros apropiados", se modificó el registro clave que representa el segundo argumento: se copió el puntero de `rsi` (string esperado) a `rdi`, de modo que `strcmp` compara el string esperado consigo mismo y devuelve 0.
 
-*Finalización con error del hijo.* Cuando la bomba estalla, termina con un código de salida distinto de 0 y el trazador aún tenía breakpoints instalados; el intento de restaurarlos generaba el error `No such process`. Se corrigió haciendo que el protocolo de limpieza solo actúe sobre los breakpoints efectivamente instalados y tolerando al hijo ya inexistente al desprenderse (`ESRCH`).
+*Entrada del usuario requerida.* El trazador corrige la comparación de la clave, no el parseo de la entrada: en cada etapa la bomba valida con `cmp $0x1,%eax` que `sscanf` haya convertido la entrada del usuario, y esa validación ocurre *antes* del punto de intercepción. Si la entrada es vacía o de un tipo incorrecto, el salto condicional desvía la ejecución a la ruta de estallido y el breakpoint nunca se alcanza. Por eso la entrada debe existir y ser parseable (un entero en las etapas 1, 3 y 5, un flotante en 2 y 6, un string no vacío en 4), aunque su *valor* es irrelevante: el trazador lo sobrescribe en la pila antes de la comparación. La solución adoptada fue desacoplar al usuario por completo: `main` crea un pipe antes del `fork` y duplica su extremo de lectura sobre el stdin del hijo, y el padre escribe en el pipe una línea parseable (`1`) por cada etapa. El resultado es una ejecución desatendida: `./tracer` corre sin interacción y funciona incluso con stdin cerrado.
+
+*Finalización con error del hijo.* Cuando la bomba estalla, termina con un código de salida distinto de 0 y el trazador aún tenía breakpoints instalados; el intento de restaurarlos generaba el error `No such process` (`ESRCH`), porque el proceso ya no existe tras ser recolectado por `waitpid`. Se corrigió en dos niveles: `escribir_palabra` (la primitiva de escritura de `memoria.c`) tolera `ESRCH` y lo trata como éxito, dado que no hay nada que restaurar sobre un proceso inexistente; y la limpieza de `rutina_observador` actúa solo sobre los breakpoints efectivamente instalados. Con esto el fallo se reporta una única vez y sin ruido.
 
 // ---------- 10. Conclusión ----------
 = Conclusión
