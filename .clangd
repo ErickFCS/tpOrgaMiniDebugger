@@ -1,0 +1,40 @@
+# Configuracion de clangd para el proyecto del trazador (C99 + ptrace).
+#
+# La fuente de verdad de las banderas es el Makefile; este archivo le indica a
+# clangd como interpretar el proyecto para que no marque errores falsos.
+
+CompileFlags:
+  # clangd compila con su propio driver; las banderas reales las toma de
+  # compile_flags.txt (que replica las del Makefile).
+  Compiler: gcc
+
+  # gcc emite avisos que clangd no entiende; se quitan para que el LSP no
+  # duplique diagnostics que ya da la compilacion con make.
+  Remove: [-W*, -f*]
+
+Diagnostics:
+  ClangTidy:
+    # Reglas utiles para este proyecto: errores comunes y performance.
+    Add: [bugprone-*, performance-*, misc-*]
+    # Params con tipos iguales seguidos son normales aqui (pid, direccion...).
+    Remove: [bugprone-easily-swappable-parameters]
+    CheckOptions:
+      # Nombres de funciones en minuscula con guion bajo, igual que el codigo.
+      readability-identifier-naming.FunctionCase: lower_case
+      readability-identifier-naming.VariableCase: lower_case
+      readability-identifier-naming.MacroCase: UPPER_CASE
+      readability-identifier-naming.StructCase: lower_case
+  UnusedIncludes: Strict
+  MissingIncludes: Strict
+
+InlayHints:
+  Enabled: true
+  ParameterNames: true
+  DeducedTypes: true
+
+Completion:
+  # No agregar includes automaticamente al aceptar una sugerencia.
+  HeaderInsertion: Never
+
+Hover:
+  ShowAKA: true

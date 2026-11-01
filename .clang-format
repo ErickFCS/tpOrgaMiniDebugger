@@ -1,0 +1,65 @@
+# Estilo para C (trazador con ptrace). Basado en LLVM pero ajustado para
+# maxima legibilidad: sin limite de columna, llaves siempre explicitas y
+# bloques cortos siempre en varias lineas.
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++03   # sintaxis C pura; clang-format no acepta 'c99'
+
+# Sin limite de columna: el salto de linea lo decide quien escribe.
+ColumnLimit: 0
+
+# Indentacion con espacios, 2 por nivel (igual que el resto del codigo).
+IndentWidth: 2
+TabWidth: 2
+UseTab: Never
+ContinuationIndentWidth: 4
+AccessModifierOffset: -2
+
+# Llaves y bloques
+BreakBeforeBraces: Attach
+InsertBraces: true            # exige llaves incluso en if/for de una linea
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortBlocksOnASingleLine: Never
+
+# Punteros pegados al nombre, como en 'char *linea'
+DerivePointerAlignment: false
+PointerAlignment: Right
+
+# Alineaciones que ayudan a leer de un vistazo
+AlignConsecutiveMacros: Consecutive
+# AlignConsecutiveAssignments: false
+# AlignConsecutiveDeclarations: false
+AlignTrailingComments: true
+AlignEscapedNewlines: Left
+
+# Deja una linea en blanco entre definiciones y conserva como maximo una
+# seguida (todo return ya exige una libre encima).
+SeparateDefinitionBlocks: Always
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+
+# Includes
+# SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+IncludeCategories:
+  # Headers del propio proyecto van primero, separados del sistema.
+  - Regex: '^"(memoria|breakpoints|trazado)\.h"'
+    Priority: 1
+  - Regex: '^<.*>'
+    Priority: 2
+  - Regex: '.*'
+    Priority: 3
+
+# Espaciados varios
+SpaceAfterCStyleCast: false
+SpaceBeforeParens: ControlStatements
+SpaceBeforeAssignmentOperators: true
+BinPackArguments: true
+# BinPackParameters: true
+IndentCaseLabels: false
+IndentCaseBlocks: false
+Cpp11BracedListStyle: true
+FixNamespaceComments: true
